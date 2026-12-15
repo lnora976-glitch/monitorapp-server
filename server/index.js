@@ -1,10 +1,18 @@
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
-const { chromium } = require('playwright');
+const cheerio = require('cheerio');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const CHECK_INTERVAL_MS = Number(process.env.CHECK_INTERVAL_MS) || 60000;
+const REQUEST_TIMEOUT_MS = 20000;
+
+const BROWSER_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+  'Accept-Language': 'pt-PT,pt;q=0.9,en;q=0.8',
+};
 
 app.use(cors());
 app.use(express.json());
@@ -12,131 +20,275 @@ app.use(express.json());
 // Banco de dados em memória
 const monitors = new Map();
 const notifications = [];
+let nextNotificationId = 1;
+let isChecking = false;
+
+// Playwright é opcional: se o browser não estiver instalado (ex.: no Render),
+// o servidor usa automaticamente o fallback axios + cheerio.
+let chromium = null;
+try {
+  ({ chromium } = require('playwright'));
+} catch (error) {
+  console.warn('Playwright indisponível — a usar fallback HTTP (axios + cheerio).');
+}
+
+async function withBrowserPage(url, handler) {
+  if (!chromium) throw new Error('Playwright indisponível');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ userAgent: BROWSER_HEADERS['User-Agent'] });
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: REQUEST_TIMEOUT_MS });
+    return await handler(page);
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+async function fetchHtml(url) {
+  const response = await axios.get(url, {
+    headers: BROWSER_HEADERS,
+    timeout: REQUEST_TIMEOUT_MS,
+    maxRedirects: 5,
+  });
+  return typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
+}
 
 // ===== MONITORAMENTO TWITCH =====
+// Usa a API GraphQL pública do site da Twitch (não precisa de credenciais).
+// Se tiveres credenciais próprias, define TWITCH_CLIENT_ID no ambiente.
+const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID || 'kimne78kx3ncx6brgo4mv6wki5h1ko';
+
 async function checkTwitch(url) {
   try {
-    const streamer = url.split('/').pop();
-    const response = await axios.get(`https://api.twitch.tv/helix/streams?user_login=${streamer}`, {
-      headers: { 'Client-ID': 'twitch_client_id' }
-    });
-    return response.data.data.length > 0 ? 'online' : 'offline';
+    const parts = url.split('?')[0].split('/').filter(Boolean);
+    const streamer = (parts[parts.length - 1] || '').toLowerCase();
+    if (!streamer) return 'error';
+
+    const response = await axios.post(
+      'https://gql.twitch.tv/gql',
+      {
+        query: 'query($login: String!) { user(login: $login) { stream { id } } }',
+        variables: { login: streamer },
+      },
+      {
+        headers: { 'Client-ID': TWITCH_CLIENT_ID, 'Content-Type': 'application/json' },
+        timeout: REQUEST_TIMEOUT_MS,
+      }
+    );
+
+    const user = response.data && response.data.data && response.data.data.user;
+    if (!user) return 'offline';
+    return user.stream ? 'live' : 'offline';
   } catch (error) {
+    console.error('Twitch:', error.message);
     return 'error';
   }
 }
 
-// ===== MONITORAMENTO YOUTUBE (via Playwright) =====
+// ===== MONITORAMENTO YOUTUBE =====
 async function checkYouTube(url) {
   try {
-    const browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage();
-    await page.goto(url, { waitUntil: 'networkidle' });
-    
-    const liveBadge = await page.$('span#thumbnail-badge');
-    await browser.close();
-    
-    return liveBadge ? 'live' : 'offline';
+    const html = await fetchHtml(url);
+    if (/"isLive"\s*:\s*true|"isLiveNow"\s*:\s*true|itemprop="isLiveBroadcast"/i.test(html)) {
+      return 'live';
+    }
+    return 'offline';
   } catch (error) {
+    console.error('YouTube:', error.message);
     return 'error';
   }
 }
 
-// ===== MONITORAMENTO PRODUTO (via Playwright) =====
+// ===== MONITORAMENTO PRODUTO / ANÚNCIO =====
+const BUY_PATTERN =
+  /add to cart|adicionar ao carrinho|comprar|buy now|comprar agora|in stock|em stock|dispon[ií]vel/i;
+const OUT_OF_STOCK_PATTERN = /esgotado|out of stock|indispon[ií]vel|unavailable|sem stock/i;
+
 async function checkProduct(url) {
   try {
-    const browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage();
-    await page.goto(url, { waitUntil: 'networkidle' });
-    
-    const buyButton = await page.$('button:has-text("Comprar"), button:has-text("Add to Cart"), button:has-text("Adicionar ao carrinho")');
-    await browser.close();
-    
-    return buyButton ? 'in_stock' : 'out_of_stock';
+    try {
+      return await withBrowserPage(url, async (page) => {
+        const buyButton = await page.$(
+          'button:has-text("Comprar"), button:has-text("Add to Cart"), button:has-text("Adicionar ao carrinho"), button:has-text("Buy now")'
+        );
+        return buyButton ? 'in_stock' : 'out_of_stock';
+      });
+    } catch (browserError) {
+      const html = await fetchHtml(url);
+      const $ = cheerio.load(html);
+      $('script, style, noscript').remove();
+      const text = $('body').text().replace(/\s+/g, ' ').trim();
+      if (OUT_OF_STOCK_PATTERN.test(text) && !/add to cart|adicionar ao carrinho|comprar agora/i.test(text)) {
+        return 'out_of_stock';
+      }
+      const clickable = $('button, a, [role="button"]')
+        .filter((_, el) => BUY_PATTERN.test($(el).text()))
+        .length;
+      return clickable > 0 ? 'in_stock' : 'out_of_stock';
+    }
   } catch (error) {
+    console.error('Produto:', error.message);
     return 'error';
   }
 }
 
-// ===== MONITORAMENTO NOTÍCIAS (via Playwright) =====
+// ===== MONITORAMENTO NOTÍCIAS =====
+const NEWS_TITLE_SELECTOR =
+  'h1, h2, h3, .article-title, .headline, .headline a, .titleline > a, .story-title, [class*="article-title"], [class*="headline"]';
+
+function extractTitles($, selector) {
+  const titles = [];
+  $(selector).each((_, el) => {
+    const text = $(el).text().replace(/\s+/g, ' ').trim();
+    if (text && text.length > 8 && text.length < 220 && !titles.includes(text)) {
+      titles.push(text);
+    }
+  });
+  return titles.slice(0, 5);
+}
+
 async function checkNews(url) {
   try {
-    const browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage();
-    await page.goto(url, { waitUntil: 'networkidle' });
-    
-    const titles = await page.$$eval('h1, h2, h3, .article-title', els => els.map(e => e.innerText).slice(0, 5));
-    await browser.close();
-    
-    return { status: 'success', newsCount: titles.length, titles };
+    try {
+      return await withBrowserPage(url, async (page) => {
+        const titles = await page.$$eval(NEWS_TITLE_SELECTOR, (els) =>
+          els
+            .map((el) => (el.innerText || '').replace(/\s+/g, ' ').trim())
+            .filter((text) => text.length > 8 && text.length < 220)
+            .filter((text, index, list) => list.indexOf(text) === index)
+            .slice(0, 5)
+        );
+        return { status: 'success', newsCount: titles.length, titles };
+      });
+    } catch (browserError) {
+      const html = await fetchHtml(url);
+      const $ = cheerio.load(html);
+      $('script, style, noscript, nav, footer, header').remove();
+      const titles = extractTitles($, NEWS_TITLE_SELECTOR);
+      return { status: 'success', newsCount: titles.length, titles };
+    }
   } catch (error) {
+    console.error('Notícias:', error.message);
     return { status: 'error' };
   }
 }
 
 // ===== FUNÇÃO PRINCIPAL DE MONITORAMENTO =====
-async function runMonitoring() {
-  console.log('🔄 Iniciando verificação...');
-  
-  for (const [id, monitor] of monitors) {
-    try {
-      let result;
-      
-      if (monitor.tipo === 'live') {
-        if (monitor.url.includes('twitch')) {
-          result = await checkTwitch(monitor.url);
-        } else if (monitor.url.includes('youtube') || monitor.url.includes('youtu.be')) {
-          result = await checkYouTube(monitor.url);
-        } else {
-          result = 'unknown';
-        }
-      } else if (monitor.tipo === 'product') {
-        result = await checkProduct(monitor.url);
-      } else if (monitor.tipo === 'news') {
-        result = await checkNews(monitor.url);
-      } else {
-        result = 'unknown';
-      }
-      
-      if (JSON.stringify(monitor.lastStatus) !== JSON.stringify(result)) {
-        notifications.push({
-          id: Date.now(),
-          monitorId: id,
-          url: monitor.url,
-          tipo: monitor.tipo,
-          novoStatus: result,
-          timestamp: new Date().toISOString(),
-          userId: monitor.userId
-        });
-        
-        monitor.lastStatus = result;
-        monitor.lastCheck = new Date();
-        console.log(`🔔 Notificação: ${monitor.url} → ${result}`);
-      }
-      
-    } catch (error) {
-      console.error(`Erro ao monitorar ${monitor.url}:`, error.message);
+async function checkMonitor(id, monitor) {
+  let result;
+
+  if (monitor.tipo === 'live') {
+    if (monitor.url.includes('twitch')) {
+      result = await checkTwitch(monitor.url);
+    } else if (monitor.url.includes('youtube') || monitor.url.includes('youtu.be')) {
+      result = await checkYouTube(monitor.url);
+    } else {
+      result = 'unknown';
     }
+  } else if (monitor.tipo === 'product') {
+    result = await checkProduct(monitor.url);
+  } else if (monitor.tipo === 'news') {
+    result = await checkNews(monitor.url);
+  } else {
+    result = 'unknown';
+  }
+
+  const changed = JSON.stringify(monitor.lastStatus) !== JSON.stringify(result);
+  monitor.lastStatus = result;
+  monitor.lastCheck = new Date();
+
+  if (changed) {
+    notifications.push({
+      id: nextNotificationId++,
+      monitorId: id,
+      url: monitor.url,
+      tipo: monitor.tipo,
+      novoStatus: result,
+      timestamp: new Date().toISOString(),
+      userId: monitor.userId,
+    });
+
+    // Mantém apenas as últimas 200 notificações em memória.
+    if (notifications.length > 200) {
+      notifications.splice(0, notifications.length - 200);
+    }
+
+    console.log(`🔔 Notificação: ${monitor.url} → ${typeof result === 'object' ? result.status : result}`);
+  }
+
+  return result;
+}
+
+async function runMonitoring() {
+  if (isChecking || monitors.size === 0) return;
+
+  isChecking = true;
+  console.log(`🔄 A verificar ${monitors.size} monitor(es)...`);
+
+  try {
+    for (const [id, monitor] of monitors) {
+      try {
+        await checkMonitor(id, monitor);
+      } catch (error) {
+        console.error(`Erro ao monitorar ${monitor.url}:`, error.message);
+      }
+    }
+  } finally {
+    isChecking = false;
   }
 }
 
 // ===== ROTAS DA API =====
+app.get('/', (req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'MonitorApp Server',
+    monitors: monitors.size,
+    notifications: notifications.length,
+    intervalSeconds: Math.round(CHECK_INTERVAL_MS / 1000),
+  });
+});
+
 app.post('/api/add-monitor', (req, res) => {
-  const { url, tipo, userId } = req.body;
+  const { url, tipo, userId } = req.body || {};
+
   if (!url || !tipo) {
     return res.status(400).json({ error: 'URL e tipo são obrigatórios' });
   }
-  
+
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (error) {
+    return res.status(400).json({ error: 'URL inválida' });
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return res.status(400).json({ error: 'A URL tem de começar por http:// ou https://' });
+  }
+
+  const allowedTypes = ['live', 'product', 'news'];
+  if (!allowedTypes.includes(tipo)) {
+    return res.status(400).json({ error: 'Tipo inválido. Usa: live, product ou news.' });
+  }
+
   const id = Date.now().toString();
-  monitors.set(id, {
-    id, url, tipo,
+  const monitor = {
+    id,
+    url,
+    tipo,
     userId: userId || 'default',
     criadoEm: new Date(),
     lastStatus: null,
-    lastCheck: null
-  });
-  
+    lastCheck: null,
+  };
+  monitors.set(id, monitor);
+
   res.json({ message: 'Monitor adicionado!', monitorId: id });
+
+  // Faz a primeira verificação quase imediata para a notificação aparecer depressa.
+  setTimeout(() => {
+    checkMonitor(id, monitor).catch((error) => console.error('Primeira verificação:', error.message));
+  }, 100);
 });
 
 app.get('/api/monitors', (req, res) => {
@@ -151,15 +303,22 @@ app.delete('/api/monitor/:id', (req, res) => {
   const { id } = req.params;
   if (monitors.has(id)) {
     monitors.delete(id);
+
+    // Remove as notificações pendentes desse monitor.
+    for (let i = notifications.length - 1; i >= 0; i--) {
+      if (notifications[i].monitorId === id) notifications.splice(i, 1);
+    }
+
     res.json({ message: 'Monitor removido' });
   } else {
     res.status(404).json({ error: 'Monitor não encontrado' });
   }
 });
 
-// Monitoramento a cada 5 minutos
-setInterval(runMonitoring, 300000);
+// Verificação periódica (e uma logo ao arrancar)
+setInterval(runMonitoring, CHECK_INTERVAL_MS);
 
 app.listen(PORT, () => {
   console.log(`🚀 Servidor rodando em http://localhost:${PORT}`);
+  runMonitoring();
 });
