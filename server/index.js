@@ -2,6 +2,8 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const cheerio = require('cheerio');
+const { checkLive, detectPlatform, isLiveStatus } = require('./platforms');
+const history = require('./history');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -51,52 +53,6 @@ async function fetchHtml(url) {
     maxRedirects: 5,
   });
   return typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
-}
-
-// ===== MONITORAMENTO TWITCH =====
-// Usa a API GraphQL pública do site da Twitch (não precisa de credenciais).
-// Se tiveres credenciais próprias, define TWITCH_CLIENT_ID no ambiente.
-const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID || 'kimne78kx3ncx6brgo4mv6wki5h1ko';
-
-async function checkTwitch(url) {
-  try {
-    const parts = url.split('?')[0].split('/').filter(Boolean);
-    const streamer = (parts[parts.length - 1] || '').toLowerCase();
-    if (!streamer) return 'error';
-
-    const response = await axios.post(
-      'https://gql.twitch.tv/gql',
-      {
-        query: 'query($login: String!) { user(login: $login) { stream { id } } }',
-        variables: { login: streamer },
-      },
-      {
-        headers: { 'Client-ID': TWITCH_CLIENT_ID, 'Content-Type': 'application/json' },
-        timeout: REQUEST_TIMEOUT_MS,
-      }
-    );
-
-    const user = response.data && response.data.data && response.data.data.user;
-    if (!user) return 'offline';
-    return user.stream ? 'live' : 'offline';
-  } catch (error) {
-    console.error('Twitch:', error.message);
-    return 'error';
-  }
-}
-
-// ===== MONITORAMENTO YOUTUBE =====
-async function checkYouTube(url) {
-  try {
-    const html = await fetchHtml(url);
-    if (/"isLive"\s*:\s*true|"isLiveNow"\s*:\s*true|itemprop="isLiveBroadcast"/i.test(html)) {
-      return 'live';
-    }
-    return 'offline';
-  } catch (error) {
-    console.error('YouTube:', error.message);
-    return 'error';
-  }
 }
 
 // ===== MONITORAMENTO PRODUTO / ANÚNCIO =====
@@ -178,19 +134,23 @@ async function checkMonitor(id, monitor) {
   let result;
 
   if (monitor.tipo === 'live') {
-    if (monitor.url.includes('twitch')) {
-      result = await checkTwitch(monitor.url);
-    } else if (monitor.url.includes('youtube') || monitor.url.includes('youtu.be')) {
-      result = await checkYouTube(monitor.url);
-    } else {
-      result = 'unknown';
-    }
+    result = await checkLive(monitor.url);
   } else if (monitor.tipo === 'product') {
     result = await checkProduct(monitor.url);
   } else if (monitor.tipo === 'news') {
     result = await checkNews(monitor.url);
   } else {
     result = 'unknown';
+  }
+
+  if (monitor.tipo === 'live') {
+    if (isLiveStatus(result)) {
+      history.startSession(monitor, monitor.platform || detectPlatform(monitor.url));
+    } else if (result === 'offline' || result === 'unknown' || result === 'login_required') {
+      history.endSession(monitor);
+    } else if (result === 'error') {
+      history.touchOpenSession(monitor.id);
+    }
   }
 
   const changed = JSON.stringify(monitor.lastStatus) !== JSON.stringify(result);
@@ -208,12 +168,13 @@ async function checkMonitor(id, monitor) {
       userId: monitor.userId,
     });
 
-    // Mantém apenas as últimas 200 notificações em memória.
     if (notifications.length > 200) {
       notifications.splice(0, notifications.length - 200);
     }
 
-    console.log(`🔔 Notificação: ${monitor.url} → ${typeof result === 'object' ? result.status : result}`);
+    console.log(
+      `🔔 Notificação: ${monitor.url} → ${typeof result === 'object' ? result.status : result}`
+    );
   }
 
   return result;
@@ -238,13 +199,29 @@ async function runMonitoring() {
   }
 }
 
+function historySummary(sessions) {
+  const liveNow = sessions.filter((session) => !session.endedAt).length;
+  const totalSeconds = sessions.reduce((total, session) => {
+    if (typeof session.durationSeconds === 'number') return total + session.durationSeconds;
+    if (!session.endedAt) {
+      return total + Math.max(0, Math.round((Date.now() - new Date(session.startedAt).getTime()) / 1000));
+    }
+    return total;
+  }, 0);
+
+  return { totalSessions: sessions.length, totalSeconds, liveNow };
+}
+
 // ===== ROTAS DA API =====
 app.get('/', (req, res) => {
+  const sessions = history.listSessions({ limit: 300 });
   res.json({
     status: 'ok',
     service: 'MonitorApp Server',
     monitors: monitors.size,
     notifications: notifications.length,
+    historySessions: sessions.length,
+    liveNow: sessions.filter((session) => !session.endedAt).length,
     intervalSeconds: Math.round(CHECK_INTERVAL_MS / 1000),
   });
 });
@@ -276,6 +253,7 @@ app.post('/api/add-monitor', (req, res) => {
     id,
     url,
     tipo,
+    platform: detectPlatform(url),
     userId: userId || 'default',
     criadoEm: new Date(),
     lastStatus: null,
@@ -283,9 +261,8 @@ app.post('/api/add-monitor', (req, res) => {
   };
   monitors.set(id, monitor);
 
-  res.json({ message: 'Monitor adicionado!', monitorId: id });
+  res.json({ message: 'Monitor adicionado!', monitorId: id, platform: monitor.platform });
 
-  // Faz a primeira verificação quase imediata para a notificação aparecer depressa.
   setTimeout(() => {
     checkMonitor(id, monitor).catch((error) => console.error('Primeira verificação:', error.message));
   }, 100);
@@ -299,12 +276,32 @@ app.get('/api/notifications', (req, res) => {
   res.json({ notifications: notifications.slice(-50) });
 });
 
+app.get('/api/history', (req, res) => {
+  const monitorId = req.query.monitorId ? String(req.query.monitorId) : undefined;
+  const limit = req.query.limit ? Number(req.query.limit) : 100;
+  const sessions = history.listSessions({ monitorId, limit });
+
+  res.json({ sessions, summary: historySummary(sessions) });
+});
+
+app.get('/api/monitors/:id/history', (req, res) => {
+  const { id } = req.params;
+  if (!monitors.has(id)) {
+    return res.status(404).json({ error: 'Monitor não encontrado' });
+  }
+
+  const sessions = history.listSessions({ monitorId: id, limit: 200 });
+  res.json({ sessions, summary: historySummary(sessions) });
+});
+
 app.delete('/api/monitor/:id', (req, res) => {
   const { id } = req.params;
-  if (monitors.has(id)) {
+  const monitor = monitors.get(id);
+
+  if (monitor) {
+    history.endSession(monitor);
     monitors.delete(id);
 
-    // Remove as notificações pendentes desse monitor.
     for (let i = notifications.length - 1; i >= 0; i--) {
       if (notifications[i].monitorId === id) notifications.splice(i, 1);
     }
