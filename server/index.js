@@ -3,6 +3,7 @@ const cors = require('cors');
 const axios = require('axios');
 const cheerio = require('cheerio');
 const { checkLive, detectPlatform, isLiveStatus } = require('./platforms');
+const { checkNewVideo } = require('./videos');
 const history = require('./history');
 
 const app = express();
@@ -135,6 +136,8 @@ async function checkMonitor(id, monitor) {
 
   if (monitor.tipo === 'live') {
     result = await checkLive(monitor.url);
+  } else if (monitor.tipo === 'video') {
+    result = await checkNewVideo(monitor.url);
   } else if (monitor.tipo === 'product') {
     result = await checkProduct(monitor.url);
   } else if (monitor.tipo === 'news') {
@@ -172,9 +175,12 @@ async function checkMonitor(id, monitor) {
       notifications.splice(0, notifications.length - 200);
     }
 
-    console.log(
-      `🔔 Notificação: ${monitor.url} → ${typeof result === 'object' ? result.status : result}`
-    );
+    if (result && typeof result === 'object') {
+      const detail = result.title || result.status || 'object';
+      console.log(`🔔 Notificação: ${monitor.url} (${monitor.tipo}) → ${detail}`);
+    } else {
+      console.log(`🔔 Notificação: ${monitor.url} (${monitor.tipo}) → ${result}`);
+    }
   }
 
   return result;
@@ -243,9 +249,9 @@ app.post('/api/add-monitor', (req, res) => {
     return res.status(400).json({ error: 'A URL tem de começar por http:// ou https://' });
   }
 
-  const allowedTypes = ['live', 'product', 'news'];
+  const allowedTypes = ['live', 'video', 'product', 'news'];
   if (!allowedTypes.includes(tipo)) {
-    return res.status(400).json({ error: 'Tipo inválido. Usa: live, product ou news.' });
+    return res.status(400).json({ error: 'Tipo inválido. Usa: live, video, product ou news.' });
   }
 
   const id = Date.now().toString();
@@ -292,6 +298,20 @@ app.get('/api/monitors/:id/history', (req, res) => {
 
   const sessions = history.listSessions({ monitorId: id, limit: 200 });
   res.json({ sessions, summary: historySummary(sessions) });
+});
+
+app.delete('/api/history/:id', (req, res) => {
+  const deleted = history.deleteSession(req.params.id);
+  if (!deleted) {
+    return res.status(404).json({ error: 'Sessão não encontrada' });
+  }
+  res.json({ message: 'Sessão apagada', deleted });
+});
+
+app.delete('/api/history', (req, res) => {
+  const monitorId = req.query.monitorId ? String(req.query.monitorId) : undefined;
+  const deleted = history.clearSessions({ monitorId });
+  res.json({ message: 'Histórico limpo', deleted });
 });
 
 app.delete('/api/monitor/:id', (req, res) => {

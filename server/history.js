@@ -185,9 +185,54 @@ function listSessions({ monitorId, limit = 100 } = {}) {
     .map((session) => ({ ...session }));
 }
 
+function deleteSession(id) {
+  const numericId = Number(id);
+  if (!Number.isFinite(numericId)) return 0;
+
+  if (db) {
+    const result = db.prepare('DELETE FROM live_sessions WHERE id = ?').run(numericId);
+    return Number(result.changes) || 0;
+  }
+
+  const index = memorySessions.findIndex((session) => session.id === numericId);
+  if (index === -1) return 0;
+  memorySessions.splice(index, 1);
+  return 1;
+}
+
+function clearSessions({ monitorId } = {}) {
+  if (db) {
+    if (monitorId) {
+      const result = db
+        .prepare('DELETE FROM live_sessions WHERE monitor_id = ?')
+        .run(monitorId);
+      return Number(result.changes) || 0;
+    }
+    const result = db.prepare('DELETE FROM live_sessions').run();
+    return Number(result.changes) || 0;
+  }
+
+  if (monitorId) {
+    let removed = 0;
+    for (let i = memorySessions.length - 1; i >= 0; i--) {
+      if (memorySessions[i].monitorId === monitorId) {
+        memorySessions.splice(i, 1);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  const removed = memorySessions.length;
+  memorySessions.length = 0;
+  return removed;
+}
+
 module.exports = {
   startSession,
   touchOpenSession,
   endSession,
   listSessions,
+  deleteSession,
+  clearSessions,
 };
